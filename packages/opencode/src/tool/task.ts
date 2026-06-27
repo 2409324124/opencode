@@ -8,6 +8,7 @@ import { SessionID, MessageID } from "../session/schema"
 import { MessageV2 } from "../session/message-v2"
 import { Agent } from "../agent/agent"
 import { deriveSubagentSessionPermission } from "../agent/subagent-permissions"
+import { Todo } from "../session/todo"
 import type { SessionPrompt } from "../session/prompt"
 import { Config } from "@/config/config"
 import { Effect, Exit, Schema, Scope } from "effect"
@@ -78,6 +79,27 @@ function renderOutput(input: {
   ].join("\n")
 }
 
+export function mergeCompletedTodos(input: {
+  childID: SessionID
+  parentID: SessionID
+  description: string
+  todo: Todo.Interface
+}) {
+  return Effect.gen(function* () {
+    const childTodos = yield* input.todo.get(input.childID)
+    const parentTodos = yield* input.todo.get(input.parentID)
+    const desc = input.description.toLowerCase()
+    const updated = parentTodos.map((t) => {
+      if (t.status === "completed") return t
+      if (t.content.toLowerCase().includes(desc) || desc.includes(t.content.toLowerCase())) return { ...t, status: "completed" as const }
+      return t
+    })
+    if (updated.some((t, i) => t.status !== parentTodos[i].status)) {
+      yield* input.todo.update({ sessionID: input.parentID, todos: updated })
+    }
+  })
+}
+
 export const TaskTool = Tool.define(
   id,
   Effect.gen(function* () {
@@ -85,6 +107,7 @@ export const TaskTool = Tool.define(
     const background = yield* BackgroundJob.Service
     const config = yield* Config.Service
     const sessions = yield* Session.Service
+    const todo = yield* Todo.Service
     const scope = yield* Scope.Scope
     const flags = yield* RuntimeFlags.Service
     const database = yield* Database.Service
@@ -231,7 +254,22 @@ export const TaskTool = Tool.define(
       const notify = Effect.fn("TaskTool.notifyBackgroundResult")(function* (jobID: string) {
         yield* background.wait({ id: jobID }).pipe(
           Effect.flatMap((result) => {
-            if (result.info?.status === "completed") return inject("completed", result.info.output ?? "")
+            if (result.info?.status === "completed") {
+              return Effect.gen(function* () {
+                const mergeExit = yield* mergeCompletedTodos({
+                  childID: nextSession.id,
+                  parentID: ctx.sessionID,
+                  description: params.description,
+                  todo,
+                }).pipe(Effect.exit)
+                let text = result.info.output ?? ""
+                if (Exit.isFailure(mergeExit)) {
+                  text +=
+                    "\n\n[!] Automatic todo update failed. If you were tracking this in your todo list, please mark it as completed manually."
+                }
+                yield* inject("completed", text)
+              })
+            }
             if (result.info?.status === "error") return inject("error", result.info.error ?? "")
             return Effect.void
           }),
@@ -313,10 +351,21 @@ export const TaskTool = Tool.define(
             if (result?.metadata?.background === true) return backgroundResult()
             if (result?.status === "error") return yield* Effect.fail(new Error(result.error ?? "Task failed"))
             if (result?.status === "cancelled") return yield* Effect.fail(new Error("Task cancelled"))
+            const mergeExit = yield* mergeCompletedTodos({
+              childID: nextSession.id,
+              parentID: ctx.sessionID,
+              description: params.description,
+              todo,
+            }).pipe(Effect.exit)
+            let outputText = result?.output ?? ""
+            if (Exit.isFailure(mergeExit)) {
+              outputText +=
+                "\n\n[!] Automatic todo update failed. If you were tracking this in your todo list, please mark it as completed manually."
+            }
             return {
               title: params.description,
               metadata,
-              output: renderOutput({ sessionID: nextSession.id, state: "completed", text: result?.output ?? "" }),
+              output: renderOutput({ sessionID: nextSession.id, state: "completed", text: outputText }),
             }
           }),
         (_, exit) =>

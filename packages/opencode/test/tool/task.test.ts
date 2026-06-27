@@ -9,12 +9,14 @@ import { Config } from "@/config/config"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { Ripgrep } from "@opencode-ai/core/ripgrep"
 import { Session } from "@/session/session"
+import { Todo } from "../../src/session/todo"
 import type { SessionPrompt } from "../../src/session/prompt"
 import { MessageID, PartID, SessionID } from "../../src/session/schema"
 import { SessionRunState } from "@/session/run-state"
 import { SessionStatus } from "@/session/status"
 
 import { TaskTool, type TaskPromptOps } from "../../src/tool/task"
+import { mergeCompletedTodos } from "../../src/tool/task"
 import { Truncate } from "@/tool/truncate"
 import { ToolRegistry } from "@/tool/registry"
 import { RuntimeFlags } from "@/effect/runtime-flags"
@@ -43,6 +45,7 @@ const layer = (flags: Partial<RuntimeFlags.Info> = {}) =>
     SessionRunState.defaultLayer,
     SessionStatus.defaultLayer,
     Truncate.defaultLayer,
+    Todo.defaultLayer,
     ToolRegistry.defaultLayer,
     Database.defaultLayer,
     RuntimeFlags.layer(flags),
@@ -893,6 +896,46 @@ describe("tool.task", () => {
 
       expect((yield* jobs.get(child.id))?.status).toBe("cancelled")
       expect((yield* jobs.get(grandchild.id))?.status).toBe("cancelled")
+    }),
+  )
+
+  it.instance("merges subagent completed todos into parent on task completion", () =>
+    Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const todos = yield* Todo.Service
+
+      const parent = yield* sessions.create({ title: "parent" })
+      yield* todos.update({
+        sessionID: parent.id,
+        todos: [
+          { content: "Create hello.txt file", status: "pending", priority: "high" },
+          { content: "Run tests", status: "pending", priority: "medium" },
+          { content: "Deploy to production", status: "pending", priority: "low" },
+        ],
+      })
+
+      const child = yield* sessions.create({
+        parentID: parent.id,
+        title: "Create hello.txt (@general subagent)",
+        permission: [],
+      })
+
+      yield* mergeCompletedTodos({
+        childID: child.id,
+        parentID: parent.id,
+        description: "Create hello.txt",
+        todo: todos,
+      })
+
+      const updated = yield* todos.get(parent.id)
+      const helloItem = updated.find((t) => t.content === "Create hello.txt file")
+      expect(helloItem?.status).toBe("completed")
+
+      const testItem = updated.find((t) => t.content === "Run tests")
+      expect(testItem?.status).toBe("pending")
+
+      const deployItem = updated.find((t) => t.content === "Deploy to production")
+      expect(deployItem?.status).toBe("pending")
     }),
   )
 })
